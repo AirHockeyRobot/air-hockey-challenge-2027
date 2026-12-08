@@ -1,0 +1,29 @@
+Air Hockey Challenge - MJLab
+
+This is the 2027 edition of the Robot Air Hockey Challenge. It ports the
+challenge (environments, Agent framework, evaluation, Classic and PPO baseline
+agents) to MJLab. It is derived from
+
+  Repository: https://github.com/AirHockeyChallenge/air_hockey_challenge
+  Branch:     qualifying-2025
+  Commit:     34729081d4327141dcf560c0fb8274cd4882e82c
+
+which is distributed under the MIT license. Its license is kept verbatim in
+LICENSE and baseline/baseline_agent/LICENSE; the year of its copyright notice
+was extended to 2025-2027. The project metadata lists the authors named in
+that notice.
+
+The robot and table models (17 XML/STL files in
+air_hockey_challenge/environments/data) come from that commit. Of the 17
+files, 15 are byte-identical to their source files. Both single.xml and
+double.xml use the new table.xml include path, and double.xml also has an
+added final newline.
+
+The PPO baseline policies (baseline/ppo_baseline_agent/trained_models/*/
+policy.npz) are NumPy conversions of the trained models (best_model.zip,
+vecnormalize.pkl) of that commit.
+
+The images in docs/assets come from the docs/assets directory of the same
+commit and are covered by the same license.
+
+Dependencies are distributed under their own licenses.

@@ -1,0 +1,17 @@
+# This is the default config file which is loaded by run.py. It contains all the parameters that can be specified for
+# the evaluation of an Agent. The parameters are explained in more detail in air_hockey_challenge/framework/evaluate_agent.py
+
+# Environment Parameters
+interpolation_order: 3
+# Execution Parameters
+render: False
+n_episodes: 1 # How many episodes one environment will run
+env: [ "tournament" ] # What environments are evaluated: hit, defend, prepare, tournament or tournament_server
+log_dir: "logs"
+seed: null # Specify a seed, set null for no custom seed
+
+# Parameter for tournament stage
+steps_per_game: 45000 # How many steps one game will last. The n_episodes determine the number of games played.
+
+# Agent Parameters
+# You can specify your own parameters here, they will be passed to the init of your Agent

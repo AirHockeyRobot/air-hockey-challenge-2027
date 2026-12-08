@@ -1,0 +1,31 @@
+.venv/
+__pycache__/
+*.py[cod]
+# Local benchmark, replay and evaluation outputs.
+artifacts/
+dist/
+logs/
+MUJOCO_LOG.TXT
+.ruff_cache/
+
+# Editor settings and temporary files.
+.idea/
+.vscode/
+.DS_Store
+*~
+*.swp
+*.swo
+
+# Local secrets; explicit examples remain versioned.
+.env
+.env.*
+!.env.example
+!.env.template
+
+# Generated packaging and analysis outputs.
+/build/
+*.egg-info/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/

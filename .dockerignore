@@ -1,0 +1,23 @@
+# Only runtime code, packaged assets and locked dependency metadata are sent.
+**
+!Dockerfile
+!.dockerignore
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!NOTICE
+!run.py
+!air_hockey_agent/
+!air_hockey_agent/**
+!air_hockey_challenge/
+!air_hockey_challenge/**
+!air_hockey_mjlab/
+!air_hockey_mjlab/**
+!baseline/
+!baseline/**
+!examples/
+!examples/**
+**/__pycache__/**
+**/*.pyc
+**/*.pyo
