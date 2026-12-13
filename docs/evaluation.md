@@ -115,4 +115,4 @@ We will categorize your agent into three categories based on the deployability p
 * Improvable
 * Non-deployable
 
-Each category is ranked separately. Please see the [challenge website](https://air-hockey-challenge.robot-learning.net) for the details of the ranking.
+Each category is ranked separately. Please see the [challenge website](https://airhockeyrobot.github.io/air-hockey-website/) for the details of the ranking.
