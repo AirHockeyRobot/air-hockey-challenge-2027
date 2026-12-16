@@ -84,6 +84,47 @@ def iiwa_link_position_and_jacobian(
     return link_position, jacobian.transpose(1, 2)
 
 
+def _iiwa_chain(
+    q: torch.Tensor,
+) -> tuple[list[torch.Tensor], list[torch.Tensor], torch.Tensor]:
+    """Joint origins, joint axes and EE position of one FK pass.
+
+    The same operations, in the same order, as ``iiwa_fk_pose_and_jacobian`` and
+    ``iiwa_link_position_and_jacobian``, so all three positions and Jacobians come
+    out bit for bit as from those functions, from one chain instead of three.
+    """
+    batch = q.shape[0]
+    rotation = torch.eye(3, dtype=q.dtype, device=q.device).expand(batch, 3, 3)
+    position = torch.zeros(batch, 3, dtype=q.dtype, device=q.device)
+    origins: list[torch.Tensor] = []
+    axes: list[torch.Tensor] = []
+    for index in range(NUM_ROBOT_JOINTS):
+        body_index = index + 2
+        body_position = _tensor(IIWA_BODY_POS[body_index], q)
+        body_rotation = _quat_to_matrix(_tensor(IIWA_BODY_QUAT[body_index], q))
+        position = position + torch.matmul(rotation, body_position)
+        rotation = torch.matmul(rotation, body_rotation)
+        origins.append(position)
+        axes.append(rotation[:, :, 2])
+        rotation = torch.matmul(rotation, _rot_z(q[:, index]))
+    ee_position = position + torch.matmul(rotation, _tensor(IIWA_BODY_POS[9], q))
+    return origins, axes, ee_position
+
+
+def _chain_jacobian(
+    point: torch.Tensor,
+    origins: torch.Tensor,
+    axes: torch.Tensor,
+    link_index: int | None = None,
+) -> torch.Tensor:
+    """Position Jacobian of ``point``; for a link, only the joints before it act on it."""
+    jacobian = torch.cross(axes, point.unsqueeze(1) - origins, dim=-1)
+    if link_index is not None:
+        active = torch.arange(NUM_ROBOT_JOINTS, device=point.device) < (link_index - 1)
+        jacobian = jacobian * active.reshape(1, -1, 1)
+    return jacobian.transpose(1, 2)
+
+
 class ConstraintSet:
     """The challenge constraints, evaluated on NumPy arrays or batched Torch tensors.
 
@@ -122,7 +163,15 @@ class ConstraintSet:
         assert isinstance(q, torch.Tensor) and isinstance(dq, torch.Tensor)
         return self._jacobian_torch(q, dq)
 
-    def _fun_torch(self, q: torch.Tensor, dq: torch.Tensor) -> ConstraintMap:
+    def fun_and_jacobian(
+        self, q: torch.Tensor, dq: torch.Tensor
+    ) -> tuple[ConstraintMap, ConstraintMap]:
+        """``fun`` and ``jacobian`` of Torch tensors from one forward-kinematics chain."""
+        _validate_state(q, dq)
+        chain = _iiwa_chain(_flatten_leading(q)[0])
+        return self._fun_torch(q, dq, chain), self._jacobian_torch(q, dq, chain)
+
+    def _fun_torch(self, q: torch.Tensor, dq: torch.Tensor, chain=None) -> ConstraintMap:
         _validate_state(q, dq)
         q_flat, leading = _flatten_leading(q)
         dq_flat, _ = _flatten_leading(dq)
@@ -130,9 +179,8 @@ class ConstraintSet:
         upper = _tensor(IIWA_POSITION_UPPER, q_flat) * 0.95
         velocity = _tensor(IIWA_VELOCITY_LIMIT, dq_flat) * 0.95
 
-        ee_position, _ = iiwa_fk_and_jacobian(q_flat)
-        wrist_position, _ = iiwa_link_position_and_jacobian(q_flat, 7)
-        elbow_position, _ = iiwa_link_position_and_jacobian(q_flat, 4)
+        origins, _, ee_position = chain if chain is not None else _iiwa_chain(q_flat)
+        wrist_position, elbow_position = origins[6], origins[3]
         x_lower = -_ROBOT_BASE_X - (_TABLE_LENGTH / 2.0 - _MALLET_RADIUS)
         y_lower = -(_TABLE_WIDTH / 2.0 - _MALLET_RADIUS)
         y_upper = -y_lower
@@ -165,7 +213,7 @@ class ConstraintSet:
             for name, value in values.items()
         }
 
-    def _jacobian_torch(self, q: torch.Tensor, dq: torch.Tensor) -> ConstraintMap:
+    def _jacobian_torch(self, q: torch.Tensor, dq: torch.Tensor, chain=None) -> ConstraintMap:
         _validate_state(q, dq)
         q_flat, leading = _flatten_leading(q)
         batch = q_flat.shape[0]
@@ -180,7 +228,10 @@ class ConstraintSet:
             dim=0,
         ).expand(batch, -1, -1)
 
-        _, ee_jacobian = iiwa_fk_and_jacobian(q_flat)
+        origins, axes, ee_position = chain if chain is not None else _iiwa_chain(q_flat)
+        origins_tensor = torch.stack(origins, dim=1)
+        axes_tensor = torch.stack(axes, dim=1)
+        ee_jacobian = _chain_jacobian(ee_position, origins_tensor, axes_tensor)
         projection = torch.tensor(
             [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 1.0, 0.0],
              [0.0, 0.0, -1.0], [0.0, 0.0, 1.0]],
@@ -190,8 +241,8 @@ class ConstraintSet:
         ee_q = torch.matmul(projection, ee_jacobian)
         ee = torch.cat((ee_q, torch.zeros_like(ee_q)), dim=-1)
 
-        _, wrist_jacobian = iiwa_link_position_and_jacobian(q_flat, 7)
-        _, elbow_jacobian = iiwa_link_position_and_jacobian(q_flat, 4)
+        wrist_jacobian = _chain_jacobian(origins[6], origins_tensor, axes_tensor, 7)
+        elbow_jacobian = _chain_jacobian(origins[3], origins_tensor, axes_tensor, 4)
         link_q = torch.stack((-wrist_jacobian[:, 2], -elbow_jacobian[:, 2]), dim=1)
         link = torch.cat((link_q, torch.zeros_like(link_q)), dim=-1)
 

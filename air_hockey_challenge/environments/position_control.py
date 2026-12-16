@@ -6,12 +6,17 @@ apply the resulting commands over 20 physics substeps per policy step.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+import gc
 import math
 from typing import TYPE_CHECKING, Literal, TypeAlias
 
+import mujoco_warp as mjwarp
 import torch
+import warp as wp
 
+from air_hockey_challenge.utils.cuda_graph import CapturedCall
 from air_hockey_challenge.utils.universal_joint_plugin import (
     VELOCITY_FILTER_RATIO, universal_joint_control,
 )
@@ -525,6 +530,87 @@ def compute_robot_torque(
     return torch.clamp(unclipped, -effort, effort), unclipped, new_integral_error
 
 
+def _mass_row_index(row_adr: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Lay the sparse mass-matrix products out row by row for a fixed-order sum."""
+    counts = row_adr[1:] - row_adr[:-1]
+    slot = torch.arange(int(counts.max()), device=row_adr.device)
+    valid = slot < counts[:, None]
+    index = torch.where(valid, row_adr[:-1, None] + slot, torch.zeros_like(slot))
+    return index, None if bool(valid.all()) else valid
+
+
+def _sum_mass_rows(
+    products: torch.Tensor, index: torch.Tensor, valid: torch.Tensor | None
+) -> torch.Tensor:
+    """Sum each row's products in the same order on every run.
+
+    ``scatter_add_`` adds in a run-dependent order on the GPU, so the torque
+    differed in the last bits between two runs with the same seed.
+    """
+    rows = products[:, index]
+    if valid is not None:
+        rows = torch.where(valid, rows, torch.zeros_like(rows))
+    return rows.sum(dim=-1)
+
+
+# The controller reads only xmat, M and qfrc_bias of the inverse-dynamics model;
+# these stages of forward() compute them (no collision, constraints or solver).
+_INVERSE_DYNAMICS_STAGES = ("kinematics", "com_pos", "crb", "com_vel", "rne")
+
+
+def inverse_dynamics_update(simulation: Simulation) -> Callable[[], None]:
+    """Return a call that updates xmat, M and qfrc_bias of ``simulation`` for its qpos/qvel.
+
+    The values equal those of ``simulation.forward()`` bit for bit; the rest of forward()
+    is skipped. On CUDA the stages are captured once as a graph, as mjlab does for forward().
+    """
+    stages = tuple(getattr(mjwarp, name) for name in _INVERSE_DYNAMICS_STAGES)
+
+    def run() -> None:
+        for stage in stages:
+            stage(simulation.wp_model, simulation.wp_data)
+
+    graph = None
+    if simulation.use_cuda_graph:
+        gc_enabled = gc.isenabled()
+        gc.disable()  # see mjlab's Simulation.create_graph
+        try:
+            with wp.ScopedDevice(simulation.wp_device):
+                with wp.ScopedCapture() as capture:
+                    run()
+            graph = capture.graph
+        finally:
+            if gc_enabled:
+                gc.enable()
+
+    def update() -> None:
+        with wp.ScopedDevice(simulation.wp_device):
+            if graph is not None:
+                wp.capture_launch(graph)
+            else:
+                run()
+
+    return update
+
+
+def _universal_joint_pair(
+    rotation_1: torch.Tensor,
+    position_1: torch.Tensor,
+    velocity_1: torch.Tensor,
+    filtered_1: torch.Tensor,
+    reference_1: torch.Tensor,
+    rotation_2: torch.Tensor,
+    position_2: torch.Tensor,
+    velocity_2: torch.Tensor,
+    filtered_2: torch.Tensor,
+    reference_2: torch.Tensor,
+) -> tuple[torch.Tensor, ...]:
+    """The universal-joint control of both robots, one call each, for one captured graph."""
+    return universal_joint_control(
+        rotation_1, position_1, velocity_1, filtered_1, reference_1
+    ) + universal_joint_control(rotation_2, position_2, velocity_2, filtered_2, reference_2)
+
+
 @dataclass
 class JointTrajectoryController:
     """Stateful batched controller core used by the single-robot ActionTerm."""
@@ -686,6 +772,8 @@ class JointTrajectoryAction(ActionTerm):
             model=robot_model,
             device=self.device,
         )
+        self._update_inverse_dynamics = inverse_dynamics_update(self._inverse_dynamics)
+        self._universal_joint_control = CapturedCall(universal_joint_control)
         wp_model = self._inverse_dynamics.wp_model
         row_adr = torch.as_tensor(
             wp_model.M_mulm_rowadr.numpy(), dtype=torch.long, device=self.device
@@ -696,10 +784,7 @@ class JointTrajectoryAction(ActionTerm):
         self._mass_adr = torch.as_tensor(
             wp_model.M_mulm_madr.numpy(), dtype=torch.long, device=self.device
         )
-        row_counts = row_adr[1:] - row_adr[:-1]
-        self._mass_row = torch.repeat_interleave(
-            torch.arange(7, device=self.device), row_counts
-        )
+        self._mass_index, self._mass_valid = _mass_row_index(row_adr)
 
     @property
     def action_dim(self) -> int:
@@ -754,9 +839,7 @@ class JointTrajectoryAction(ActionTerm):
     def _multiply_robot_mass(self, acceleration: torch.Tensor) -> torch.Tensor:
         mass_values = self._inverse_dynamics.data.M[:, self._mass_adr]
         products = mass_values * acceleration[:, self._mass_col]
-        result = torch.zeros_like(acceleration)
-        result.scatter_add_(1, self._mass_row.expand(self.num_envs, -1), products)
-        return result
+        return _sum_mass_rows(products, self._mass_index, self._mass_valid)
 
     def apply_actions(self) -> None:
         q_ref, dq_ref, ddq_ref = self._controller.next_reference()
@@ -769,7 +852,7 @@ class JointTrajectoryAction(ActionTerm):
         # The inverse-dynamics forward also gives the rotation for universal-joint control.
         self._inverse_dynamics.data.qpos[:] = robot_pos
         self._inverse_dynamics.data.qvel[:] = self._filtered_joint_vel
-        self._inverse_dynamics.forward()
+        self._update_inverse_dynamics()
         rotation = self._inverse_dynamics.data.xmat[:, self._striker_link_fk_id].clone()
         mass_acceleration = self._multiply_robot_mass(clipped_acc)
         bias = self._inverse_dynamics.data.qfrc_bias
@@ -787,7 +870,7 @@ class JointTrajectoryAction(ActionTerm):
         universal_pos = self._entity.data.joint_pos[:, self._universal_ids]
         universal_vel = self._entity.data.joint_vel[:, self._universal_ids]
         universal_desired, self._filtered_universal_vel, universal_torque = (
-            universal_joint_control(
+            self._universal_joint_control(
                 rotation,
                 universal_pos,
                 universal_vel,
@@ -940,6 +1023,8 @@ class DoubleJointTrajectoryAction(ActionTerm):
             model=robot_model,
             device=self.device,
         )
+        self._update_inverse_dynamics = inverse_dynamics_update(self._inverse_dynamics)
+        self._universal_joint_pair = CapturedCall(_universal_joint_pair)
         wp_model = self._inverse_dynamics.wp_model
         row_adr = torch.as_tensor(
             wp_model.M_mulm_rowadr.numpy(), dtype=torch.long, device=self.device
@@ -950,10 +1035,7 @@ class DoubleJointTrajectoryAction(ActionTerm):
         self._mass_adr = torch.as_tensor(
             wp_model.M_mulm_madr.numpy(), dtype=torch.long, device=self.device
         )
-        row_counts = row_adr[1:] - row_adr[:-1]
-        self._mass_row = torch.repeat_interleave(
-            torch.arange(7, device=self.device), row_counts
-        )
+        self._mass_index, self._mass_valid = _mass_row_index(row_adr)
 
     # The incoming action includes the external opponent's targets after the learner's.
     @property
@@ -1084,9 +1166,7 @@ class DoubleJointTrajectoryAction(ActionTerm):
     def _multiply_robot_mass(self, acceleration: torch.Tensor) -> torch.Tensor:
         mass_values = self._inverse_dynamics.data.M[:, self._mass_adr]
         products = mass_values * acceleration[:, self._mass_col]
-        result = torch.zeros_like(acceleration)
-        result.scatter_add_(1, self._mass_row.expand(self.num_envs, -1), products)
-        return result
+        return _sum_mass_rows(products, self._mass_index, self._mass_valid)
 
     def apply_actions(self) -> None:
         if self._trajectory_1 is None or self._trajectory_2 is None:
@@ -1116,7 +1196,7 @@ class DoubleJointTrajectoryAction(ActionTerm):
         # Robot 1 inverse dynamics and torque
         self._inverse_dynamics.data.qpos[:] = pos_1
         self._inverse_dynamics.data.qvel[:] = self._filtered_joint_vel_1
-        self._inverse_dynamics.forward()
+        self._update_inverse_dynamics()
         rot_1 = self._inverse_dynamics.data.xmat[:, self._striker_link_fk_id].clone()
         mass_acc_1 = self._multiply_robot_mass(acc_1)
         bias_1 = self._inverse_dynamics.data.qfrc_bias
@@ -1134,7 +1214,7 @@ class DoubleJointTrajectoryAction(ActionTerm):
         # Robot 2 inverse dynamics and torque
         self._inverse_dynamics.data.qpos[:] = pos_2
         self._inverse_dynamics.data.qvel[:] = self._filtered_joint_vel_2
-        self._inverse_dynamics.forward()
+        self._update_inverse_dynamics()
         rot_2 = self._inverse_dynamics.data.xmat[:, self._striker_link_fk_id].clone()
         mass_acc_2 = self._multiply_robot_mass(acc_2)
         bias_2 = self._inverse_dynamics.data.qfrc_bias
@@ -1149,32 +1229,22 @@ class DoubleJointTrajectoryAction(ActionTerm):
         )
         self._entity.set_joint_effort_target(torque_2, joint_ids=self._robot2_ids)
 
-        # Robot 1 universal joint
+        # Universal joints of both robots, in one call.
         # The wrap check of both robots compares against Robot 1's previous angles.
-        wrap_reference_2 = self._prev_u_pos_1
         u_pos_1 = self._entity.data.joint_pos[:, self._u1_ids]
         u_vel_1 = self._entity.data.joint_vel[:, self._u1_ids]
-        u_des_1, self._filtered_u_vel_1, u_torque_1 = universal_joint_control(
-            rot_1,
-            u_pos_1,
-            u_vel_1,
-            self._filtered_u_vel_1,
-            self._prev_u_pos_1,
-        )
-        self._prev_u_pos_1 = u_pos_1.clone()
-        self._entity.set_joint_effort_target(u_torque_1, joint_ids=self._u1_ids)
-
-        # Robot 2 universal joint
         u_pos_2 = self._entity.data.joint_pos[:, self._u2_ids]
         u_vel_2 = self._entity.data.joint_vel[:, self._u2_ids]
-        u_des_2, self._filtered_u_vel_2, u_torque_2 = universal_joint_control(
-            rot_2,
-            u_pos_2,
-            u_vel_2,
-            self._filtered_u_vel_2,
-            wrap_reference_2,
+        (
+            u_des_1, self._filtered_u_vel_1, u_torque_1,
+            u_des_2, self._filtered_u_vel_2, u_torque_2,
+        ) = self._universal_joint_pair(
+            rot_1, u_pos_1, u_vel_1, self._filtered_u_vel_1, self._prev_u_pos_1,
+            rot_2, u_pos_2, u_vel_2, self._filtered_u_vel_2, self._prev_u_pos_1,
         )
+        self._prev_u_pos_1 = u_pos_1.clone()
         self._prev_u_pos_2 = u_pos_2.clone()
+        self._entity.set_joint_effort_target(u_torque_1, joint_ids=self._u1_ids)
         self._entity.set_joint_effort_target(u_torque_2, joint_ids=self._u2_ids)
 
         self._last_trace = {

@@ -65,6 +65,7 @@ def publish_challenge_diagnostics(
     """Publish the batched constraints and Jacobians and the success flag."""
     del env_ids
     q, dq = _robot_state(env)
-    env.extras["challenge/constraints_value"] = CONSTRAINTS.fun(q, dq)
-    env.extras["challenge/constraints_jacobian"] = CONSTRAINTS.jacobian(q, dq)
+    values, jacobians = CONSTRAINTS.fun_and_jacobian(q, dq)
+    env.extras["challenge/constraints_value"] = values
+    env.extras["challenge/constraints_jacobian"] = jacobians
     env.extras["challenge/success"] = challenge_success(env, task)
