@@ -232,12 +232,9 @@ class ConstraintSet:
         origins_tensor = torch.stack(origins, dim=1)
         axes_tensor = torch.stack(axes, dim=1)
         ee_jacobian = _chain_jacobian(ee_position, origins_tensor, axes_tensor)
-        projection = torch.tensor(
-            [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 1.0, 0.0],
-             [0.0, 0.0, -1.0], [0.0, 0.0, 1.0]],
-            dtype=q.dtype,
-            device=q.device,
-        )
+        projection = _tensor(
+            (-1., 0., 0., 0., -1., 0., 0., 1., 0., 0., 0., -1., 0., 0., 1.), q,
+        ).reshape(5, 3)
         ee_q = torch.matmul(projection, ee_jacobian)
         ee = torch.cat((ee_q, torch.zeros_like(ee_q)), dim=-1)
 

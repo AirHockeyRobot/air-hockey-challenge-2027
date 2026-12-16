@@ -38,15 +38,23 @@ class CapturedCall:
         self._outputs: tuple[torch.Tensor, ...] = ()
 
     def __call__(self, *inputs: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        if not self._enabled or not inputs[0].is_cuda:
+        outputs = self.replay(*inputs)
+        if outputs is None:
             return self.function(*inputs)
+        return tuple(output.clone() for output in outputs)
+
+    def replay(self, *inputs: torch.Tensor) -> tuple[torch.Tensor, ...] | None:
+        """Borrow graph outputs until the next replay. None requests eager fallback."""
+        if not self._enabled or not inputs[0].is_cuda:
+            return None
         key = tuple((value.shape, value.dtype, value.device) for value in inputs)
         if key != self._key and not self._capture(inputs, key):
-            return self.function(*inputs)
+            return None
         for static, value in zip(self._inputs, inputs):
-            static.copy_(value)
+            if static is not value:
+                static.copy_(value)
         self._graph.replay()
-        return tuple(output.clone() for output in self._outputs)
+        return self._outputs
 
     def _capture(self, inputs: tuple[torch.Tensor, ...], key) -> bool:
         gc_enabled = gc.isenabled()

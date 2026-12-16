@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Literal
 
 import torch
 
+from air_hockey_challenge.utils.cuda_graph import CapturedCall
+
 from air_hockey_challenge.constraints.constraints import CONSTRAINTS
 from air_hockey_challenge.environments.mjlab import AIR_HOCKEY_ENTITY_NAME
 
@@ -22,11 +24,12 @@ ChallengeTask = Literal["hit_single", "hit", "defend", "prepare", "tournament"]
 def _robot_state(env: ManagerBasedRlEnv) -> tuple[torch.Tensor, torch.Tensor]:
     arena = env.scene[AIR_HOCKEY_ENTITY_NAME]
     action_term = env.action_manager.get_term("joint_trajectory")
-    if hasattr(action_term, "filtered_joint_velocities"):
+    both = getattr(action_term, "filtered_joint_velocities", None)
+    if both is not None:
         q = torch.stack(
             (arena.data.joint_pos[:, :7], arena.data.joint_pos[:, 9:16]), dim=1
         )
-        dq = action_term.filtered_joint_velocities.reshape(env.num_envs, 2, 7)
+        dq = both.reshape(env.num_envs, 2, 7)
     else:
         q = arena.data.joint_pos[:, :7].unsqueeze(1)
         dq = action_term.filtered_joint_velocity.unsqueeze(1)
@@ -57,6 +60,11 @@ def challenge_success(env: ManagerBasedRlEnv, task: ChallengeTask) -> torch.Tens
     return success.to(torch.int64)
 
 
+def _flat_diagnostics(q, dq):
+    pair = CONSTRAINTS.fun_and_jacobian(q, dq)
+    return tuple(group[key] for group in pair for key in CONSTRAINTS.names)
+
+
 def publish_challenge_diagnostics(
     env: ManagerBasedRlEnv,
     env_ids: torch.Tensor | None,
@@ -65,7 +73,15 @@ def publish_challenge_diagnostics(
     """Publish the batched constraints and Jacobians and the success flag."""
     del env_ids
     q, dq = _robot_state(env)
-    values, jacobians = CONSTRAINTS.fun_and_jacobian(q, dq)
+    if task == "tournament" and q.is_cuda:
+        if not hasattr(env, "_challenge_diagnostics_graph"):
+            env._challenge_diagnostics_graph = CapturedCall(_flat_diagnostics)
+        outputs = env._challenge_diagnostics_graph(q, dq)
+        keys = CONSTRAINTS.names
+        values = dict(zip(keys, outputs[:len(keys)], strict=True))
+        jacobians = dict(zip(keys, outputs[len(keys):], strict=True))
+    else:
+        values, jacobians = CONSTRAINTS.fun_and_jacobian(q, dq)
     env.extras["challenge/constraints_value"] = values
     env.extras["challenge/constraints_jacobian"] = jacobians
     env.extras["challenge/success"] = challenge_success(env, task)

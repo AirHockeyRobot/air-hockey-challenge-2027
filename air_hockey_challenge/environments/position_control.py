@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 import gc
 import math
 from typing import TYPE_CHECKING, Literal, TypeAlias
@@ -105,7 +106,16 @@ def interpolation_action_shape(order: InterpolationOrder) -> tuple[int, ...]:
 
 
 def _tensor(values: tuple[float, ...], like: torch.Tensor) -> torch.Tensor:
+    if like.is_cuda:
+        return _cuda_constant(values, like.dtype, like.device)
     return torch.as_tensor(values, dtype=like.dtype, device=like.device)
+
+
+@lru_cache(maxsize=256)
+@torch.inference_mode(False)
+def _cuda_constant(values: tuple[float, ...], dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """Immutable IIWA parameters. Reuse device storage across controller substeps."""
+    return torch.as_tensor(values, dtype=dtype, device=device)
 
 
 # Solve the cubic interpolation coefficients in closed form.
@@ -1054,6 +1064,9 @@ class DoubleJointTrajectoryAction(ActionTerm):
 
     @property
     def last_trace(self) -> dict[str, torch.Tensor]:
+        # A caller retaining a trace must not see the next substep overwrite it.
+        if hasattr(self, "_pair_graph") and self._last_trace is self._pair_graph.worker._last_trace:
+            self._last_trace = {k: v.clone() for k, v in self._last_trace.items()}
         return self._last_trace
 
     @property
@@ -1183,6 +1196,15 @@ class DoubleJointTrajectoryAction(ActionTerm):
         counter = getattr(self._env, "_sim_step_counter", 0)
         self._update_joint_velocity_filter(max(0, counter - 1))
 
+        refs = (q_ref_1, dq_ref_1, ddq_ref_1, q_ref_2, dq_ref_2, ddq_ref_2)
+        if isinstance(self, TournamentJointTrajectoryAction) and q_ref_1.is_cuda:
+            if not hasattr(self, "_pair_graph"):
+                self._pair_graph = _TournamentControlGraph(self)
+            self._pair_graph.run(self, refs)
+        else:
+            self._control_pair(*refs)
+
+    def _control_pair(self, q_ref_1, dq_ref_1, ddq_ref_1, q_ref_2, dq_ref_2, ddq_ref_2):
         pos_1 = self._entity.data.joint_pos[:, self._robot1_ids]
         pos_2 = self._entity.data.joint_pos[:, self._robot2_ids]
 
@@ -1194,8 +1216,8 @@ class DoubleJointTrajectoryAction(ActionTerm):
         acc_1, acc_2 = ddq_ref_1, ddq_ref_2
 
         # Robot 1 inverse dynamics and torque
-        self._inverse_dynamics.data.qpos[:] = pos_1
-        self._inverse_dynamics.data.qvel[:] = self._filtered_joint_vel_1
+        self._inverse_dynamics.data.qpos[:].copy_(pos_1)
+        self._inverse_dynamics.data.qvel[:].copy_(self._filtered_joint_vel_1)
         self._update_inverse_dynamics()
         rot_1 = self._inverse_dynamics.data.xmat[:, self._striker_link_fk_id].clone()
         mass_acc_1 = self._multiply_robot_mass(acc_1)
@@ -1212,8 +1234,8 @@ class DoubleJointTrajectoryAction(ActionTerm):
         self._entity.set_joint_effort_target(torque_1, joint_ids=self._robot1_ids)
 
         # Robot 2 inverse dynamics and torque
-        self._inverse_dynamics.data.qpos[:] = pos_2
-        self._inverse_dynamics.data.qvel[:] = self._filtered_joint_vel_2
+        self._inverse_dynamics.data.qpos[:].copy_(pos_2)
+        self._inverse_dynamics.data.qvel[:].copy_(self._filtered_joint_vel_2)
         self._update_inverse_dynamics()
         rot_2 = self._inverse_dynamics.data.xmat[:, self._striker_link_fk_id].clone()
         mass_acc_2 = self._multiply_robot_mass(acc_2)
@@ -1380,3 +1402,49 @@ class TournamentJointTrajectoryAction(DoubleJointTrajectoryAction):
             (actions.shape[0],) + interpolation_action_shape(self.cfg.interpolation_order[1])
         ).clone()
         self._substep = 0
+
+class _TournamentControlGraph:
+    """Experimental fixed-scene controller. Only the owner advances its CPU filter and clock."""
+
+    _state = (
+        "_prev_cmd_pos_1", "_prev_cmd_pos_2", "_i_error_1", "_i_error_2",
+        "_filtered_u_vel_1", "_filtered_u_vel_2", "_prev_u_pos_1", "_prev_u_pos_2",
+    )
+    _inputs = _state + (
+        "_filtered_joint_vel_1", "_filtered_joint_vel_2", "_opponent_policy_action",
+        "_opponent_phase", "_opponent_ik_iterations",
+    )
+
+    def __init__(self, owner):
+        from copy import copy
+        # The shallow copy shares the fixed scene, effort targets and inverse
+        # dynamics scratch buffers. Replay receives new state tensors each time.
+        self.worker = copy(owner)
+        self.worker._universal_joint_pair = _universal_joint_pair
+        self.worker._update_inverse_dynamics = self._inverse
+        self.call = CapturedCall(self._run)
+
+    def _inverse(self):
+        sim = self.worker._inverse_dynamics
+        for stage in _INVERSE_DYNAMICS_STAGES:
+            getattr(mjwarp, stage)(sim.wp_model, sim.wp_data)
+
+    def _run(self, *args):
+        for name, value in zip(self._inputs, args[6:], strict=True):
+            setattr(self.worker, name, value)
+        with wp.ScopedStream(wp.stream_from_torch(args[0].device), sync_enter=False, sync_exit=False):
+            self.worker._control_pair(*args[:6])
+        # Reuse the same buffers as recurrent inputs on the next replay.
+        state = args[6:6 + len(self._state)]
+        for name, static in zip(self._state, state, strict=True):
+            static.copy_(getattr(self.worker, name))
+        return state
+
+    def run(self, owner, refs):
+        state = self.call.replay(*refs, *(getattr(owner, name) for name in self._inputs))
+        if state is None:
+            owner._control_pair(*refs)
+            return
+        for name, value in zip(self._state, state, strict=True):
+            setattr(owner, name, value)
+        owner._last_trace = self.worker._last_trace
